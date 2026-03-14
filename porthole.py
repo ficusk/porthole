@@ -271,6 +271,7 @@ if (projects.length === 0) {
       const a = document.createElement("a");
       a.className = "entry";
       a.href = "http://" + host + ":" + e.port;
+      a.target = "_blank";
       a.innerHTML =
         '<span class="branch">' + esc(e.branch) + '</span>' +
         '<span class="meta">:' + e.port + ' · ' + esc(e.cmd) + '</span>';
