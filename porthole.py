@@ -3,13 +3,22 @@
 
 import http.server
 import json
+import logging
 import os
 import re
 import subprocess
 import socket
 import struct
+import time
 from collections import defaultdict
 from pathlib import Path
+
+logging.basicConfig(
+    format="%(asctime)s %(message)s",
+    datefmt="%H:%M:%S",
+    level=logging.INFO,
+)
+log = logging.getLogger("porthole")
 
 PORT = 9000
 
@@ -32,10 +41,12 @@ def get_listening_ports():
     ports = {}  # port -> pid
     try:
         # macOS: use lsof
+        t0 = time.monotonic()
         out = subprocess.run(
             ["lsof", "-iTCP", "-sTCP:LISTEN", "-nP", "-F", "pcn"],
             capture_output=True, text=True, timeout=5,
         )
+        log.info("lsof listening ports: %.0fms", (time.monotonic() - t0) * 1000)
         pid = None
         cmd = None
         for line in out.stdout.splitlines():
@@ -55,23 +66,30 @@ def get_listening_ports():
                     if PORT_MIN <= port <= PORT_MAX and port not in EXCLUDED_PORTS:
                         if port not in ports:
                             ports[port] = {"pid": pid, "cmd": cmd}
-    except Exception:
-        pass
+    except subprocess.TimeoutExpired:
+        log.warning("lsof listening ports: TIMED OUT (5s)")
+    except Exception as e:
+        log.warning("lsof listening ports: error %s", e)
     return ports
 
 
 def get_cwd_for_pid(pid):
     """Get the current working directory of a process."""
     try:
+        t0 = time.monotonic()
         out = subprocess.run(
             ["lsof", "-a", "-p", str(pid), "-Fn", "-d", "cwd"],
             capture_output=True, text=True, timeout=3,
         )
+        elapsed = (time.monotonic() - t0) * 1000
+        log.info("lsof cwd pid=%s: %.0fms", pid, elapsed)
         for line in out.stdout.splitlines():
             if line.startswith("n/"):
                 return line[1:]
-    except Exception:
-        pass
+    except subprocess.TimeoutExpired:
+        log.warning("lsof cwd pid=%s: TIMED OUT (3s)", pid)
+    except Exception as e:
+        log.warning("lsof cwd pid=%s: error %s", pid, e)
     return None
 
 
@@ -82,10 +100,12 @@ def git_info(cwd):
 
     try:
         # Get the branch name
+        t0 = time.monotonic()
         branch = subprocess.run(
             ["git", "-C", cwd, "rev-parse", "--abbrev-ref", "HEAD"],
             capture_output=True, text=True, timeout=3,
         )
+        log.info("git branch %s: %.0fms", cwd, (time.monotonic() - t0) * 1000)
         branch_name = branch.stdout.strip() if branch.returncode == 0 else None
 
         if branch.returncode != 0:
@@ -93,10 +113,12 @@ def git_info(cwd):
 
         # Get the project name — resolve through worktrees
         # git-common-dir gives us the .git dir of the main repo (even from a worktree)
+        t0 = time.monotonic()
         common = subprocess.run(
             ["git", "-C", cwd, "rev-parse", "--git-common-dir"],
             capture_output=True, text=True, timeout=3,
         )
+        log.info("git common-dir %s: %.0fms", cwd, (time.monotonic() - t0) * 1000)
         if common.returncode == 0:
             git_common = common.stdout.strip()
             # Resolve relative path against cwd
@@ -106,23 +128,31 @@ def git_info(cwd):
                 project_root = git_common_path.parent
             else:
                 # bare repo or unusual layout — fall back to toplevel
+                t0 = time.monotonic()
                 toplevel = subprocess.run(
                     ["git", "-C", cwd, "rev-parse", "--show-toplevel"],
                     capture_output=True, text=True, timeout=3,
                 )
+                log.info("git toplevel %s: %.0fms", cwd, (time.monotonic() - t0) * 1000)
                 project_root = Path(toplevel.stdout.strip()) if toplevel.returncode == 0 else Path(cwd)
             project_name = project_root.name
         else:
             return None, None
 
         return project_name, branch_name
-    except Exception:
+    except subprocess.TimeoutExpired as e:
+        log.warning("git timed out for %s: %s", cwd, e.cmd)
+        return None, None
+    except Exception as e:
+        log.warning("git error for %s: %s", cwd, e)
         return None, None
 
 
 def scan():
     """Scan ports and return grouped data."""
+    t_start = time.monotonic()
     ports_info = get_listening_ports()
+    log.info("found %d ports in range %d-%d", len(ports_info), PORT_MIN, PORT_MAX)
     projects = defaultdict(list)
 
     for port, info in sorted(ports_info.items()):
@@ -141,6 +171,8 @@ def scan():
         }
         projects[entry["project"]].append(entry)
 
+    log.info("scan complete: %d projects, %.0fms total",
+             len(projects), (time.monotonic() - t_start) * 1000)
     return dict(projects)
 
 
