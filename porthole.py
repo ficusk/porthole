@@ -183,11 +183,83 @@ def git_info(cwd):
         return None, None
 
 
+PREFERRED_CONTAINER_WORKDIRS = ("/app", "/workspace", "/src", "/code")
+
+
+def docker_port_to_host_path():
+    """Map {host_port: host_source_path} for bind mounts of running containers.
+
+    Covers dev-in-container setups (Docker, OrbStack) where the host-side listener
+    is owned by the VM/proxy and has no useful cwd. The container's bind mount
+    points back at the real source tree on the host.
+    """
+    result = {}
+    try:
+        t0 = time.monotonic()
+        ids = subprocess.run(
+            ["docker", "ps", "-q"],
+            capture_output=True, text=True, timeout=5,
+        )
+        log.info("docker ps: %.0fms", (time.monotonic() - t0) * 1000)
+        if ids.returncode != 0 or not ids.stdout.strip():
+            return result
+        container_ids = ids.stdout.split()
+
+        t0 = time.monotonic()
+        out = subprocess.run(
+            ["docker", "inspect", *container_ids],
+            capture_output=True, text=True, timeout=5,
+        )
+        log.info("docker inspect (%d containers): %.0fms",
+                 len(container_ids), (time.monotonic() - t0) * 1000)
+        if out.returncode != 0:
+            return result
+
+        for c in json.loads(out.stdout):
+            binds = [m for m in (c.get("Mounts") or []) if m.get("Type") == "bind"]
+            if not binds:
+                continue
+
+            source = None
+            for dest in PREFERRED_CONTAINER_WORKDIRS:
+                for m in binds:
+                    if m.get("Destination") == dest:
+                        source = m.get("Source")
+                        break
+                if source:
+                    break
+            if not source:
+                for m in binds:
+                    src = m.get("Source") or ""
+                    if src.startswith("/Users/"):
+                        source = src
+                        break
+            if not source:
+                continue
+
+            ports = (c.get("NetworkSettings") or {}).get("Ports") or {}
+            for bindings in ports.values():
+                for b in bindings or []:
+                    try:
+                        host_port = int(b.get("HostPort", ""))
+                    except (ValueError, TypeError):
+                        continue
+                    result.setdefault(host_port, source)
+    except FileNotFoundError:
+        pass  # docker not installed
+    except subprocess.TimeoutExpired:
+        log.warning("docker: TIMED OUT")
+    except Exception as e:
+        log.warning("docker: error %s", e)
+    return result
+
+
 def scan():
     """Scan ports and return grouped data."""
     t_start = time.monotonic()
     ports_info = get_listening_ports()
     log.info("found %d ports in range %d-%d", len(ports_info), PORT_MIN, PORT_MAX)
+    docker_map = docker_port_to_host_path()
     projects = defaultdict(list)
 
     for port, info in sorted(ports_info.items()):
@@ -198,6 +270,9 @@ def scan():
             inferred = infer_project_dir_from_cmdline(info["pid"])
             if inferred:
                 project_name, branch = git_info(inferred)
+
+        if not project_name and port in docker_map:
+            project_name, branch = git_info(docker_map[port])
 
         # Skip non-git processes (system services, apps, etc.)
         if not project_name:
