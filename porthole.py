@@ -93,6 +93,41 @@ def get_cwd_for_pid(pid):
     return None
 
 
+def get_cmdline_for_pid(pid):
+    """Return the process's argv as a list of whitespace-split tokens."""
+    try:
+        t0 = time.monotonic()
+        out = subprocess.run(
+            ["ps", "-p", str(pid), "-ww", "-o", "command="],
+            capture_output=True, text=True, timeout=3,
+        )
+        log.info("ps cmdline pid=%s: %.0fms", pid, (time.monotonic() - t0) * 1000)
+        return out.stdout.strip().split()
+    except subprocess.TimeoutExpired:
+        log.warning("ps cmdline pid=%s: TIMED OUT (3s)", pid)
+    except Exception as e:
+        log.warning("ps cmdline pid=%s: error %s", pid, e)
+    return []
+
+
+def infer_project_dir_from_cmdline(pid):
+    """Look for a script path in argv and return its containing directory.
+
+    Covers the case where a dev server is launched from a non-git cwd but
+    points at a source file inside a real repo (e.g. `bun ~/projects/foo/src/cli.ts`
+    run from ~/scratch).
+    """
+    argv = get_cmdline_for_pid(pid)
+    # Skip argv[0] (the interpreter binary itself).
+    for token in argv[1:]:
+        if not token.startswith("/"):
+            continue
+        if not os.path.exists(token):
+            continue
+        return token if os.path.isdir(token) else os.path.dirname(token)
+    return None
+
+
 def git_info(cwd):
     """Get project name and branch from a directory. Handles worktrees."""
     if not cwd:
@@ -158,6 +193,11 @@ def scan():
     for port, info in sorted(ports_info.items()):
         cwd = get_cwd_for_pid(info["pid"])
         project_name, branch = git_info(cwd)
+
+        if not project_name:
+            inferred = infer_project_dir_from_cmdline(info["pid"])
+            if inferred:
+                project_name, branch = git_info(inferred)
 
         # Skip non-git processes (system services, apps, etc.)
         if not project_name:
